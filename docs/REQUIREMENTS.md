@@ -1,7 +1,7 @@
 # Smart Build Parameter Plugin 需求文档
 
-- **版本**: v0.1（草案，供评审）
-- **日期**: 2026-11-03
+- **版本**: v1.0（一期实现定稿，对应插件 0.1.0）
+- **日期**: 2026-12-06（初稿 2026-11-03）
 - **适用范围**: 第一期（Phase 1）
 - **配套文档**: [测试验证文档](./TEST_PLAN.md)
 
@@ -195,6 +195,8 @@ Jenkins 原生参数类型（String / Choice / Boolean Parameter 等）在**交�
 - 错误态**不渲染任何 `value` 控件**（而非禁用控件）——结构化表单因此完全不提交该参数（与 D1 同构），
   Pipeline 中 `params.X` 回退到配置的默认值；stderr 首行（≤2KB）与退出码并入错误消息；
 - 缓存仅缓存**成功**结果（失败后"重试"必然重跑）；并发渲染经实例级同步保证单次执行；
+- "重试"端点要求 `Item.BUILD` 权限（与构建页本身一致）——每次重试都会在控制器上重新执行来源，
+  只读用户不应能触发（TC-SEC-003）；
 - 超限（stdout > `maxOutputBytes`）与超时都会 `destroyForcibly`，不会泄漏进程；stderr 始终后台排空，避免管道写满阻塞。
 
 ### FR-4 HTTP 动态下拉参数（`smartSelect`，source=http）
@@ -235,7 +237,7 @@ Jenkins 原生参数类型（String / Choice / Boolean Parameter 等）在**交�
 
 实现语义（与 FR-3 对齐）：
 - `HttpSelectSource` 与 `ShellSelectSource` 共用基类 `SmartSelectSource`（TTL 缓存、`fetch(forceRefresh)`、
-  选项清洗），符号 `http`，在 job-config 高级区与 shell 来源并列（dropdownDescriptorSelector）；
+  选项清洗），符号 `httpSource`，在 job-config 高级区与 shell 来源并列（dropdownDescriptorSelector）；
   构建页渲染、重试端点、错误态不渲染 `value` 控件、多选拼接语义**全部复用 FR-3**；
 - 请求用 JDK 内置 `java.net.http.HttpClient`（连接超时 = 请求超时 = `timeoutSeconds`，默认 10），
   每次 fetch 新建 client；TLS 跟随控制器 JVM 默认校验；
@@ -250,7 +252,9 @@ Jenkins 原生参数类型（String / Choice / Boolean Parameter 等）在**交�
   `textLines`（每行一个选项）；结果统一经 `cleanOptions`（去空白、去重、保序）；
 - 防御：响应体读到 `maxOutputBytes` 上限即中止报错（非静默截断）；非 2xx 先排空连接再报状态码；
   连接失败按异常类型归类，消息不含 URL 之外的内部细节；
-- Pipeline：`smartSelect(name:'BR', source: http(url:'…', responseType:'textLines'))`。
+- 响应体按字节整体读入后再一次性按 UTF-8 解码（逐块解码会破坏跨块边界的中日韩等多字节字符）；
+  读取中途的 I/O 异常按连接失败报告，不会静默返回空选项；
+- Pipeline：`smartSelect(name:'BR', source: httpSource(url:'…', responseType:'textLines'))`。
 
 ### FR-5 Build With Parameters 页面现代化
 
@@ -339,7 +343,7 @@ Jenkins 原生参数类型（String / Choice / Boolean Parameter 等）在**交�
 | NFR-2 | 安全 | ① 凭证仅存于 Jenkins 凭证库，配置/页面/日志不回显明文；② Shell 源命令由具备 Job/Configure 权限者配置、在控制器执行，风险与 Active Choices 同类，文档明示（二期考虑脚本审批）；③ 选项值渲染一律 HTML 转义防 XSS；④ HTTP 源存在 SSRF 面，一期在文档与管理员须知中明示，二期提供 URL 白名单 |
 | NFR-3 | 兼容性 | ① Jenkins 基线 2.528.x LTS（JDK 17+，编译目标 17）；② 不覆盖任何核心资源/模板；③ 安装、启用、禁用、卸载插件不破坏既有 Job 配置（卸载后新类型参数定义残留时降级为不可识别定义，不影响其他参数与构建）；④ 与声明式 Pipeline `parameters` 指令、Replay、Rebuild 兼容 |
 | NFR-4 | 质量 | SpotBugs 零告警（随构建强制）；核心逻辑单元测试覆盖；JenkinsRule 集成测试覆盖表单与提交链路 |
-| NFR-5 | 国际化 | UI 文案资源化（`config.jelly.properties` 中英双语），一期提供 zh_CN 与英文 |
+| NFR-5 | 国际化 | UI 文案资源化，一期提供 zh_CN 与英文：配置表单标题（各 `config.jelly` 旁的 `config.properties` / `config_zh_CN.properties`）、配置页内联帮助（`help*_zh_CN.html`）、构建页与历史页文案（`index` / `value` 的 `_zh_CN.properties`、`Messages_zh_CN`），均随请求语言切换 |
 
 ## 7. "不破坏"红线清单（回归验收基准）
 
@@ -368,20 +372,27 @@ Jenkins 原生参数类型（String / Choice / Boolean Parameter 等）在**交�
 | D4 | 下拉过滤为**前端子串匹配**（大小写不敏感） | 简单可靠；拼音/远程搜索列入二期 |
 | D5 | Shell 源命令在**控制器**执行 | 表单渲染发生在控制器侧；风险与权限边界在 NFR-2 明示 |
 | D6 | 现代化 UI 为**渐进增强**，不覆盖核心模板 | 落实"只增强、不破坏"红线 |
+| D7 | 取值来源的 Pipeline 符号命名为 **`shellSource` / `httpSource`**（2026-12-06） | core 的 `hudson.tasks.Shell` 已占用 `@Symbol("shell")`：声明式 `parameters {}` 里的嵌套调用 `shell(command: …, timeoutSeconds: 10)` 会解析到它并报 "Invalid parameter timeoutSeconds"（脚本式 `properties()` 恰好按类型解析才未暴露）。符号是全局命名空间，`http` 这类通用词同样易冲突，故两个来源统一采用带角色后缀的唯一名称 |
 
 ## 10. 附录
 
 ### 10.1 Pipeline 符号速查（一期）
 
+> `source` 必须用符号调用写法 `shellSource(...)` / `httpSource(...)`；纯 Map 写法（如 `[type: 'shell', …]`）
+> 不会被解析为取值来源。来源符号不用更短的 `shell` / `http`，见决策 D7。
+
 ```groovy
-parameters {
-  smartBoolean(name: 'DEPLOY_DB', defaultValue: false, controls: 'DB_HOST,DB_PORT', description: '部署数据库')
-  smartCheckbox(name: 'ENV', options: 'dev\ntest\nprod', defaultChecked: 'dev', delimiter: ',', description: '环境(多选)')
-  smartSelect(name: 'BRANCH', selectMode: 'single', filterable: true, description: '分支',
-      source: [type: 'shell', command: 'git ls-remote --heads https://github.com/jenkinsci/jenkins.git | cut -f2', timeoutSeconds: 10])
-  smartSelect(name: 'APPS', selectMode: 'multiple', filterable: true, description: '应用(多选)',
-      source: [type: 'http', url: 'https://apps.example.com/api/v1/list', authType: 'bearer',
-               credentialsId: 'apps-token', responseType: 'jsonArray'])
+pipeline {
+  agent any
+  parameters {
+    smartBoolean(name: 'DEPLOY_DB', defaultValue: false, controls: 'DB_HOST,DB_PORT', description: '部署数据库')
+    smartCheckbox(name: 'ENV', options: 'dev\ntest\nprod', defaultChecked: 'dev', delimiter: ',', description: '环境(多选)')
+    smartSelect(name: 'BRANCH', selectMode: 'single', filterable: true, description: '分支',
+        source: shellSource(command: 'git ls-remote --heads https://github.com/jenkinsci/jenkins.git | cut -d/ -f3', timeoutSeconds: 10))
+    smartSelect(name: 'APPS', selectMode: 'multiple', filterable: true, description: '应用(多选)',
+        source: httpSource(url: 'https://apps.example.com/api/v1/list', authType: 'bearer',
+                     credentialsId: 'apps-token', responseType: 'jsonArray'))
+  }
 }
 ```
 

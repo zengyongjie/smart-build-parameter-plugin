@@ -1,5 +1,8 @@
 <div>
-  Where the options come from. <b>Shell command</b>: runs on the Jenkins controller with
-  <code>/bin/sh -c</code>, one option per output line (blank lines and surrounding whitespace removed).
-  Configure timeout, cache TTL and the output-size limit here.
+  Where the options come from.
+  <b>Shell command</b>: runs on the Jenkins controller with <code>/bin/sh -c</code>, one option per
+  output line (blank lines and surrounding whitespace removed).
+  <b>HTTP URL</b>: a GET request made from the controller to a static URL, parsed as a JSON array,
+  a simplified JSON path, or one option per line; authentication comes from the Jenkins credential
+  store. Configure timeout, cache TTL and the output-size limit for the chosen source here.
 </div>

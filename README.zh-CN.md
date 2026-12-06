@@ -27,11 +27,14 @@
 ## 环境要求
 
 * Jenkins **2.528 及以上**（基于 2.528 LTS 线开发，在 2.580 LTS 上验证）
-* Pipeline 用户无需额外依赖；插件仅有一个可选依赖（`credentials`，用于带认证的 HTTP 源）
+* Pipeline 用户无需额外依赖。插件依赖 Jenkins 的
+  [Credentials](https://plugins.jenkins.io/credentials/) 系列插件（`credentials` 与
+  `plain-credentials`）来实现带认证的 HTTP 源，Jenkins 会随插件一并安装。
 
 ## 安装
 
-尚未发布到 Update Center，请从源码构建：
+从 [Releases 页面](https://github.com/zengyongjie/smart-build-parameter-plugin/releases)
+下载 `smart-build-parameter-plugin.hpi`，或从源码构建：
 
 ```bash
 # JDK 17/21 + Maven 3.9+ …
@@ -44,6 +47,10 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 在 **Manage Jenkins → Plugins → Advanced settings → Upload Plugin** 上传
 `target/smart-build-parameter-plugin.hpi` 后重启即可。
+
+**卸载**：任务配置（`config.xml`）里的智能参数定义会保留。插件缺席期间这些定义被跳过，其余
+（原生）参数照常工作，因此重新安装插件即可恢复——但插件卸载期间**不要**保存任务配置，
+否则被跳过的定义会被永久丢弃。
 
 ## 用法
 
@@ -101,14 +108,14 @@ smartCheckbox(name: 'REGIONS',
 properties([
   parameters([
     smartSelect(name: 'BRANCH', selectMode: 'single', defaultValue: 'main',
-                source: shell(command: 'git ls-remote --heads https://github.com/jenkinsci/jenkins.git | cut -d/ -f3',
+                source: shellSource(command: 'git ls-remote --heads https://github.com/jenkinsci/jenkins.git | cut -d/ -f3',
                               cacheTtlSeconds: 60)),
     smartSelect(name: 'SVCS', selectMode: 'multiple', delimiter: ',',
-                source: shell(command: 'kubectl get svc -o name', timeoutSeconds: 10)),
+                source: shellSource(command: 'kubectl get svc -o name', timeoutSeconds: 10)),
     smartSelect(name: 'VERSION',
-                source: http(url: 'https://releases.example.com/api/versions')),
+                source: httpSource(url: 'https://releases.example.com/api/versions')),
     smartSelect(name: 'SERVICE',
-                source: http(url: 'https://api.example.com/deployables',
+                source: httpSource(url: 'https://api.example.com/deployables',
                              responseType: 'jsonPath', jsonPath: 'data.items[*].name',
                              authType: 'bearer', credentialsId: 'api-token'))
   ])
@@ -121,9 +128,9 @@ properties([
   客户端子串过滤。
 * 多选的取值语义与 `smartCheckbox` 一致（分隔符拼接字符串，保持勾选顺序）。
 * 源在任务配置的 **Advanced** 区配置：
-  * `shell(command, timeoutSeconds = 5, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB)` —
+  * `shellSource(command, timeoutSeconds = 5, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB)` —
     在**控制器**上执行 `/bin/sh -c`，每行输出一个选项（去除首尾空白，丢弃空行与重复项）。
-  * `http(url, timeoutSeconds = 10, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB,
+  * `httpSource(url, timeoutSeconds = 10, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB,
     authType = none|basic|bearer, credentialsId, responseType = jsonArray|jsonPath|textLines,
     jsonPath)` — 基于 `java.net.http.HttpClient`；`jsonPath` 支持一次 `[*]` 展开，
     如 `data.items[*].name`。
@@ -146,6 +153,19 @@ properties([
 
 ![构建历史 Parameters 页面](docs/img/build-history.png)
 
+## 安全说明
+
+* **Shell 源在控制器上执行。** 每当构建页渲染或点击 **重试** 时，`shellSource(command: …)` 都会以
+  Jenkins 控制器进程的用户身份执行 `/bin/sh -c`。能配置该任务的人就能在控制器上执行命令——
+  与内建节点上的 shell 步骤或 Active Choices 脚本是同一信任级别，请据此授予 Job/Configure 权限。
+* **HTTP 源能访问你的网络。** 请求由控制器发出，除公网地址外也能访问内网服务（SSRF 风险面）。
+  本版本不提供 URL 白名单，计划在二期提供。
+* **凭证不离开凭证库。** Basic/Bearer 密钥只在请求时从 Jenkins 凭证库读取，不会存入任务配置，
+  也不会出现在页面、日志或错误信息中。
+* **选项值按文本渲染。** 无论 Shell 命令或接口返回什么内容，在构建页和构建历史页都会做 HTML 转义。
+* **重试需要 Item/Build 权限。** 选项重载接口会在控制器上重新执行取值来源，因此仅对有权触发
+  构建的用户开放。
+
 ## 构建与测试
 
 ```bash
@@ -156,7 +176,13 @@ mvn test -Dtest=SmartBooleanParameterDefinitionTest#configRoundtrip  # 单个方
 ```
 
 设计文档（[`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md)）与含执行记录的测试计划
-（[`docs/TEST_PLAN.md`](docs/TEST_PLAN.md)）记录了行为契约与 72 个自动化测试。
+（[`docs/TEST_PLAN.md`](docs/TEST_PLAN.md)）记录了行为契约与验证情况：60 个手写 JUnit 5 用例
+（JenkinsRule + HtmlUnit——单元、构建页与历史页 DOM、安全、性能、声明式 Pipeline、国际化），
+外加 Jenkins 父 POM 注入到每次构建中的健全性检查，以及在真实 Jenkins 2.580.2 LTS 上的脚本化端到端验证。
+
+## 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可证
 

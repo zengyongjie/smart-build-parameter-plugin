@@ -29,12 +29,16 @@ environment variable of the same name.
 ## Requirements
 
 * Jenkins **2.528 or newer** (developed on the 2.528 LTS line, verified on 2.580 LTS)
-* Pipeline users need nothing extra; the plugin has one optional dependency
-  (`credentials`) for authenticated HTTP sources
+* Pipeline users need nothing extra. The plugin depends on the Jenkins
+  [Credentials](https://plugins.jenkins.io/credentials/) plugins (`credentials` and
+  `plain-credentials`) for authenticated HTTP sources; Jenkins installs them together with the
+  plugin.
 
 ## Installation
 
-Not yet in the Update Center — build from source:
+Download `smart-build-parameter-plugin.hpi` from the
+[releases page](https://github.com/zengyongjie/smart-build-parameter-plugin/releases) — or build
+from source:
 
 ```bash
 # JDK 17/21 + Maven 3.9+ …
@@ -47,6 +51,11 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 Upload `target/smart-build-parameter-plugin.hpi` in **Manage Jenkins → Plugins → Advanced
 settings → Upload Plugin**, then restart.
+
+**Uninstalling:** jobs keep their smart parameter definitions in `config.xml`. While the plugin
+is absent those definitions are skipped and the remaining (native) parameters keep working, so
+reinstalling the plugin restores them — but do **not** save the job configuration while the
+plugin is uninstalled, or the skipped definitions are dropped for good.
 
 ## Usage
 
@@ -112,14 +121,14 @@ radio / checkbox controls.
 properties([
   parameters([
     smartSelect(name: 'BRANCH', selectMode: 'single', defaultValue: 'main',
-                source: shell(command: 'git ls-remote --heads https://github.com/jenkinsci/jenkins.git | cut -d/ -f3',
+                source: shellSource(command: 'git ls-remote --heads https://github.com/jenkinsci/jenkins.git | cut -d/ -f3',
                               cacheTtlSeconds: 60)),
     smartSelect(name: 'SVCS', selectMode: 'multiple', delimiter: ',',
-                source: shell(command: 'kubectl get svc -o name', timeoutSeconds: 10)),
+                source: shellSource(command: 'kubectl get svc -o name', timeoutSeconds: 10)),
     smartSelect(name: 'VERSION',
-                source: http(url: 'https://releases.example.com/api/versions')),
+                source: httpSource(url: 'https://releases.example.com/api/versions')),
     smartSelect(name: 'SERVICE',
-                source: http(url: 'https://api.example.com/deployables',
+                source: httpSource(url: 'https://api.example.com/deployables',
                              responseType: 'jsonPath', jsonPath: 'data.items[*].name',
                              authType: 'bearer', credentialsId: 'api-token'))
   ])
@@ -133,10 +142,10 @@ properties([
 * Multi-select value semantics match `smartCheckbox` (delimiter-joined string, selection
   order preserved).
 * Sources are configured in the job-config **Advanced** section:
-  * `shell(command, timeoutSeconds = 5, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB)` —
+  * `shellSource(command, timeoutSeconds = 5, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB)` —
     runs `/bin/sh -c` **on the controller**, one option per output line (trimmed, blank
     lines and duplicates dropped).
-  * `http(url, timeoutSeconds = 10, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB,
+  * `httpSource(url, timeoutSeconds = 10, cacheTtlSeconds = 0, maxOutputBytes = 64 KiB,
     authType = none|basic|bearer, credentialsId, responseType = jsonArray|jsonPath|textLines,
     jsonPath)` — `java.net.http.HttpClient`; `jsonPath` accepts one `[*]` expansion such
     as `data.items[*].name`.
@@ -164,6 +173,24 @@ properties([
 
 ![Build history Parameters page](docs/img/build-history.png)
 
+## Security notes
+
+* **Shell sources run on the controller.** `shellSource(command: …)` executes `/bin/sh -c` as the
+  Jenkins controller process user whenever the build page renders or **Retry** is clicked.
+  Anyone who can configure the job can therefore run commands on the controller — the same
+  trust level as shell steps on the built-in node or Active Choices scripts. Grant
+  Job/Configure accordingly.
+* **HTTP sources can reach your network.** The request is sent from the controller, so besides
+  public URLs it can reach internal services (an SSRF surface). No URL allow-list is enforced
+  in this release; phase 2 plans one.
+* **Credentials never leave the store.** Basic/Bearer secrets are read from the Jenkins
+  credential store at request time only; they are not stored in the job configuration and never
+  appear in pages, logs or error messages.
+* **Option values are rendered as text.** Whatever a shell command or an endpoint returns is
+  HTML-escaped on the build page and on the build-history page.
+* **Retry needs Item/Build.** The option-reload endpoint re-runs the source on the controller, so
+  it is limited to users who may trigger the build.
+
 ## Building & testing
 
 ```bash
@@ -175,7 +202,14 @@ mvn test -Dtest=SmartBooleanParameterDefinitionTest#configRoundtrip  # single me
 
 The design document ([`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md), 中文) and the test
 plan with execution records ([`docs/TEST_PLAN.md`](docs/TEST_PLAN.md), 中文) document the
-behavioral contract and the 72 automated tests.
+behavioral contract and the verification: 60 hand-written JUnit 5 cases (JenkinsRule +
+HtmlUnit — unit, build-page and history-page DOM, security, performance, Declarative
+Pipeline, localization) plus the sanity checks the Jenkins parent POM injects into every
+build, and scripted end-to-end runs on a real Jenkins 2.580.2 LTS.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

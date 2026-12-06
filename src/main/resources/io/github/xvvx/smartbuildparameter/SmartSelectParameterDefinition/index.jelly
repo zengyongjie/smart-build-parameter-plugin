@@ -16,15 +16,16 @@
         <j:choose>
           <j:when test="${result.error != null}">
             <!-- FR-3 行为规范 4: inline error + retry, no value control ⇒ the parameter
-                 cannot be submitted in this state, and the page stays functional. -->
+                 cannot be submitted in this state, and the page stays functional.
+                 Plain ${...}: this script escapes by default (h.escape would escape twice). -->
             <div class="smart-select-error" data-smart-select-error="true">
-              <span class="error">${h.escape(result.error)}</span>
+              <span class="error">${result.error}</span>
               <button type="button" class="smart-select-retry jenkins-button">${%retry}</button>
             </div>
           </j:when>
           <j:otherwise>
             <button type="button" class="jenkins-button smart-select-box" aria-expanded="false">
-              <span class="smart-select-value">${h.escape(it.displayValue)}</span>
+              <span class="smart-select-value">${it.displayValue}</span>
             </button>
             <div class="smart-select-list" style="display:none">
               <j:if test="${it.filterableEnabled}">

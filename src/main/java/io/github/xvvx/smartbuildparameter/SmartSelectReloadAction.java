@@ -22,6 +22,11 @@ import org.kohsuke.stapler.json.JsonHttpResponse;
  *
  * <p>Not a {@code /descriptorByName/...} URL on purpose: descriptor-by-name routing is awkward
  * for nested {@code $DescriptorImpl} classes, and this endpoint needs the job anyway.</p>
+ *
+ * <p>Permission: the source is (re-)evaluated for callers who may trigger the build
+ * ({@code Item.BUILD}) only. Core shows the parameter form itself to any reader, but every call
+ * re-runs the configured source on the controller, bypassing the TTL cache — a read-only user
+ * must not be able to trigger that (NFR-2 / TC-SEC-003).</p>
  */
 @Extension
 public class SmartSelectReloadAction implements RootAction {
@@ -52,7 +57,8 @@ public class SmartSelectReloadAction implements RootAction {
             data.put("error", Messages.SmartSelectParameterDefinition_Reload_unknown_job());
             return new JsonHttpResponse(data);
         }
-        j.checkPermission(Item.READ);
+        j.checkPermission(Item.READ); // no "unknown job" oracle for users who cannot see it
+        j.checkPermission(Item.BUILD); // re-running the source is for people who can build
         ParametersDefinitionProperty property = j.getProperty(ParametersDefinitionProperty.class);
         ParameterDefinition def = property == null ? null : property.getParameterDefinition(name);
         if (!(def instanceof SmartSelectParameterDefinition smart) || smart.getSource() == null) {

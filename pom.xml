@@ -101,6 +101,18 @@
       <artifactId>workflow-multibranch</artifactId>
       <scope>test</scope>
     </dependency>
+    <!-- Declarative Pipeline: `pipeline { parameters { … } }` integration tests. -->
+    <dependency>
+      <groupId>org.jenkinsci.plugins</groupId>
+      <artifactId>pipeline-model-definition</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- Project-based permission matrix for the authorization cases (TC-SEC-003). -->
+    <dependency>
+      <groupId>org.jenkins-ci.plugins</groupId>
+      <artifactId>matrix-auth</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <repositories>

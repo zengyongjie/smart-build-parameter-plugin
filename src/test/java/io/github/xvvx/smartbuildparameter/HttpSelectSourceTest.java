@@ -306,13 +306,13 @@ class HttpSelectSourceTest {
 
     // ------------------------------------------------------- TC-FR4-007: Pipeline
 
-    /** TC-FR4-007: `smartSelect(source: http(...))` registers from Pipeline and the value reaches the build. */
+    /** TC-FR4-007: `smartSelect(source: httpSource(...))` registers from Pipeline and the value reaches the build. */
     @Test
     void pipelineSymbolRegistersHttpSource(JenkinsRule r) throws Exception {
         WorkflowJob p = r.jenkins.createProject(WorkflowJob.class, "pipe-http");
         p.setDefinition(new CpsFlowDefinition(
                 "properties([parameters([smartSelect(name: 'BR', defaultValue: 'a', source: "
-                        + "http(url: '" + base + "/lines', responseType: 'textLines'))])])\n"
+                        + "httpSource(url: '" + base + "/lines', responseType: 'textLines'))])])\n"
                         + "node { echo \"branch=${params.BR}\" }", true));
         r.buildAndAssertSuccess(p);
 

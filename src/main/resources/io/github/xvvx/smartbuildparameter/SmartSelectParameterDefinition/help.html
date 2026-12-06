@@ -1,7 +1,8 @@
 <div>
-  A dropdown whose options are produced by an <b>option source</b> (shell command now; HTTP in a later release)
-  instead of a static list. Options are evaluated when the build form renders; a failure shows an inline
-  error with a <b>Retry</b> button instead of breaking the page, and the parameter cannot be submitted in
-  that state. Value semantics match the smart checkbox parameter: the submitted value is one string
-  (multi-select selections joined with the delimiter, list order preserved).
+  A dropdown whose options are produced by an <b>option source</b> — a shell command or an
+  HTTP(S) endpoint — instead of a static list. Options are evaluated when the build form
+  renders; a failure shows an inline error with a <b>Retry</b> button instead of breaking the
+  page, and the parameter cannot be submitted in that state. Value semantics match the smart
+  checkbox parameter: the submitted value is one string (multi-select selections joined with
+  the delimiter, list order preserved).
 </div>

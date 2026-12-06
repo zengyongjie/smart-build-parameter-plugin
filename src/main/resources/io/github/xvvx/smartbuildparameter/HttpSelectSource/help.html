@@ -1,3 +1,5 @@
-<p>Fetches options with an HTTP GET request to a static URL (phase 1). Authentication is
+<p>Fetches options with an HTTP GET request to a static URL. Authentication is
 always taken from the Jenkins credential store — credentials are never stored in the
-parameter configuration.</p>
+parameter configuration. The request is sent from the Jenkins controller, so it can reach
+hosts on your internal network as well as the public internet (an SSRF surface): grant
+Job/Configure accordingly.</p>

@@ -12,6 +12,7 @@ import hudson.Util;
 import hudson.security.ACL;
 import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -55,6 +56,8 @@ public class HttpSelectSource extends SmartSelectSource {
 
     static final int DEFAULT_TIMEOUT_SECONDS = 10;
     static final int DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
+    /** Pipeline symbol of this source (unique across Jenkins; see {@link DescriptorImpl}). */
+    public static final String SYMBOL = "httpSource";
 
     static final String AUTH_NONE = "none";
     static final String AUTH_BASIC = "basic";
@@ -191,7 +194,7 @@ public class HttpSelectSource extends SmartSelectSource {
             throw new SmartSourceException(Messages.HttpSelectSource_Http_status(status));
         }
 
-        String body = readBounded(response.body());
+        String body = readBounded(response.body(), maxOutputBytes);
         if (body == null) { // over the limit
             throw new SmartSourceException(Messages.HttpSelectSource_Output_too_large(maxOutputBytes));
         }
@@ -230,23 +233,29 @@ public class HttpSelectSource extends SmartSelectSource {
         }
     }
 
-    /** Reads up to {@code maxOutputBytes}; returns null when the body exceeds it (over-limit error). */
-    private String readBounded(InputStream in) {
+    /**
+     * Reads up to {@code limit} bytes; returns null when the body exceeds it (over-limit error).
+     * Package-private so the chunk-boundary behaviour can be unit-tested with a synthetic stream.
+     */
+    static String readBounded(InputStream in, int limit) throws SmartSourceException {
         try (InputStream body = in) {
-            byte[] buf = new byte[8192];
-            StringBuilder sb = new StringBuilder();
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
             int total = 0;
             int n;
-            while ((n = body.read(buf)) != -1) {
+            while ((n = body.read(chunk)) != -1) {
                 total += n;
-                if (total > maxOutputBytes) {
+                if (total > limit) {
                     return null;
                 }
-                sb.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                buf.write(chunk, 0, n);
             }
-            return sb.toString();
+            // Decode ONCE, after the whole body is in: decoding each chunk on its own corrupts
+            // multi-byte UTF-8 sequences (e.g. CJK option values) that straddle a chunk boundary.
+            return buf.toString(StandardCharsets.UTF_8);
         } catch (IOException e) {
-            return "";
+            // Mid-body I/O failure: report it instead of silently returning an empty option list.
+            throw new SmartSourceException(Messages.HttpSelectSource_Connection_failed(e.getClass().getSimpleName()));
         }
     }
 
@@ -352,8 +361,13 @@ public class HttpSelectSource extends SmartSelectSource {
         return out;
     }
 
+    /**
+     * Symbol {@value HttpSelectSource#SYMBOL}. Named after the source's role, like
+     * {@code shellSource}: bare words such as {@code http} risk colliding with symbols of other
+     * plugins inside Declarative {@code parameters {}} blocks.
+     */
     @Extension
-    @Symbol("http")
+    @Symbol(HttpSelectSource.SYMBOL)
     public static class DescriptorImpl extends hudson.model.Descriptor<SmartSelectSource> {
 
         @Override

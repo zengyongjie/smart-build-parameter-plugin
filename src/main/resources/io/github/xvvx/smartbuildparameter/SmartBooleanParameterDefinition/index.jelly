@@ -6,8 +6,9 @@
       <input type="hidden" name="name" value="${it.name}"/>
       <!-- data-controls: js/smart-params.js hides the named parameter blocks while unchecked
            (core `field-disabled` → not submitted, decision D1). -->
+      <!-- f:checkbox escapes its title itself; pre-escaping here would escape twice. -->
       <span data-smart-param="boolean" data-controls="${it.controls}">
-        <f:checkbox title="${h.escape(it.name)}" name="value" checked="${it.defaultValue}"/>
+        <f:checkbox title="${it.name}" name="value" checked="${it.defaultValue}"/>
       </span>
     </div>
   </f:entry>

@@ -6,11 +6,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Jenkins plugin (`smart-build-parameter-plugin`, HPI packaging) providing smart build
 parameter types for declarative pipelines. **Authoritative specs: `docs/REQUIREMENTS.md`
-(FR-1…FR-6, decisions D1–D6) and `docs/TEST_PLAN.md` (TC-* cases) — keep code and docs in
+(FR-1…FR-6, decisions D1–D7) and `docs/TEST_PLAN.md` (TC-* cases) — keep code and docs in
 sync.** Implemented: `SmartCheckboxParameterDefinition` (FR-2, symbol `smartCheckbox`),
 `SmartBooleanParameterDefinition` (FR-1, symbol `smartBoolean`), and
 `SmartSelectParameterDefinition` (FR-3, symbol `smartSelect`) with two sources:
-`ShellSelectSource` (symbol `shell`) and `HttpSelectSource` (FR-4, symbol `http`);
+`ShellSelectSource` (symbol `shellSource`) and `HttpSelectSource` (FR-4, symbol `httpSource`);
 `SmartBuildParameterPageDecorator` (FR-5, modernized Build With Parameters page);
 FR-6 done: build-history Parameters page modernization via `ParameterValue` subclasses
 (`SmartBooleanParameterValue`, `SmartMultiParameterValue`) with their own `value.jelly`
@@ -39,6 +39,14 @@ docker run --rm --user "$(id -u):$(id -g)" \
 Reuse the host `~/.m2` mount — it already caches Jenkins artifacts from prior work.
 If Maven and a JDK (17 or 21) have since been installed on the host, plain `mvn <goals>` works too.
 
+Dependency downloads can STALL inside that container (direct TLS to repo.jenkins-ci.org from the
+Docker bridge is flaky on this host; the host shell goes through a local proxy): a build sitting at
+`--- smart-build-parameter-plugin:hpi ---` with no output, ~0 CPU and no new files under `~/.m2`
+is hung in a socket read, not working. Kill it and add `--network host
+-e HTTPS_PROXY=http://127.0.0.1:7897 -e HTTP_PROXY=http://127.0.0.1:7897 -e NO_PROXY=localhost,127.0.0.1`
+plus `-U -Daether.connector.connectTimeout=15000 -Daether.connector.requestTimeout=90000` to `mvn`.
+`.local/seed-and-verify.sh` (untracked) is the curl-seeding fallback.
+
 ## Common commands
 
 Substitute `<goals>` in the command above (or run directly if Maven is installed):
@@ -52,6 +60,20 @@ Substitute `<goals>` in the command above (or run directly if Maven is installed
 
 Tests boot a real in-memory Jenkins per class (`JenkinsRule` via JUnit 5 `@WithJenkins`);
 first runs are slow. A first-ever build downloads a lot of dependencies.
+
+Live smoke (install / disable / enable / uninstall / reinstall + Declarative E2E + screenshots)
+runs on a THROWAWAY container, never on the user's instance at `:8080`: `.local/e2e/run.sh`
+(+ `reg-*.xml`, untracked) drives `sbp-reg` — the same `jenkins/jenkins:2.580.2-lts` image with
+an empty JENKINS_HOME holding only this plugin's dependency closure + `workflow-aggregator`
+(read `Plugin-Dependencies` manifests to compute it), anonymous admin, no setup wizard;
+third-party HTTP comes from a host stub reached as `host.docker.internal:8099`. Create the
+baseline jobs BEFORE copying the `.hpi` in (as `.jpi`, core warns on `.hpi`); every later step is
+one REST call + `docker restart` — disable
+`POST pluginManager/plugin/<shortName>/makeDisabled?value=true`, enable `…?value=false`,
+uninstall `POST …/doUninstall`. curl needs `-g` for `tree=[…]` URLs and a cookie jar +
+`Jenkins-Crumb` header for POSTs; `GET /build` is 405; `field-disabled` only exists after JS ran
+(not in curl output); native-page DOM diffs are meaningful only after normalizing
+`/static/<hash>`, `/adjuncts/<hash>` and the session crumb.
 
 ## Architecture
 
@@ -78,8 +100,9 @@ Extension point: parameter definitions extending `SimpleParameterDefinition` (je
   json-attribute checkbox controls; a source failure renders an inline error + Retry and **no
   `value` control** (so the parameter is not submitted). Retry fetches
   `/smart-build-parameter/reloadOptions?job=<fullName>&name=<param>` — a `RootAction`
-  (`SmartSelectReloadAction`), NOT a `/descriptorByName/` URL (that route 404s for nested
-  `$DescriptorImpl` classes).
+  (`SmartSelectReloadAction`) that requires `Item.READ` **and `Item.BUILD`** (it re-runs the
+  source, bypassing the TTL cache, so it is for people who may build), NOT a
+  `/descriptorByName/` URL (that route 404s for nested `$DescriptorImpl` classes).
 - `SmartBuildParameterPageDecorator` (FR-5): a `PageDecorator` whose `header.jelly` appends
   `css/smart-build-page.css` + `js/smart-build-page.js` (defer) when the request URI ends in
   `/build` (core's Build With Parameters form is `hudson/model/ParametersDefinitionProperty/index.jelly`,
@@ -155,7 +178,10 @@ Extension point: parameter definitions extending `SimpleParameterDefinition` (je
   inside a `display:none` container (e.g. the smartSelect option list before opening the box)
   fires event handlers but does NOT apply the default action — open the box first, then click
   the option. And `r.buildAndAssertSuccess()` schedules a NEW build — after a form submission,
-  wait (`r.waitUntilNoActivity()`) and assert on `p.getBuildByNumber(1)` instead.
+  wait (`r.waitUntilNoActivity()`) and assert on `p.getBuildByNumber(1)` instead. An `HtmlPage`
+  reference is STALE once its window navigated elsewhere (`wc.goTo(...)`, a JSON `goTo`, …):
+  clicking a button on it submits the raw form (`json=init`, server: "Failed to parse JSON:init")
+  instead of running core's JS — re-open the page right before the click.
   `FalsifyingWebConnection` lives in `org.htmlunit.util` (not `org.htmlunit`) here; it is the
   way to simulate plugin-resource 404s while core JS keeps running. When clicking the Build
   button by XPath keep the defensive exclusion `not(contains(@class,'smart-select-confirm'))`
@@ -189,10 +215,51 @@ Extension point: parameter definitions extending `SimpleParameterDefinition` (je
   exceptions must be rethrown as unchecked inside). Ternary `int`-constant/`Integer` mixing
   reboxes (SpotBugs BX_UNBOXING_IMMEDIATELY_REBOXED) — store `timeoutSeconds`-style fields as
   `int` with null/default normalization in the constructor. Pipeline nested describables need
-  symbol-call syntax (`source: http(url: '…')`); a plain map `[type: 'http', ...]` is not resolved.
+  symbol-call syntax (`source: httpSource(url: '…')`); a plain map `[type: 'httpSource', ...]` is not resolved.
+- **Symbols live in one global namespace** — `shell` is core's `hudson.tasks.Shell`, so a nested
+  `shell(command: …, timeoutSeconds: 10)` resolved to that builder ("Invalid parameter
+  timeoutSeconds") *only in Declarative* `parameters {}` (scripted `properties([...])` happened to
+  resolve by type and hid it). Hence `shellSource` / `httpSource` (decision D7). The real
+  directive is exercised by `DeclarativePipelineTest` — never validate a symbol change against
+  scripted syntax alone.
 - The parent POM enforces `access-modifier-checker`: never touch core-class public fields directly
   (e.g. use `StringParameterValue.getValue()`, not `.value`) — `verify` fails on violations.
 - Pipeline test deps: the `properties` step comes from **`workflow-multibranch`** (class
   `JobPropertyStep`), `echo` from `workflow-basic-steps`, `sh`/`node` from
-  `workflow-durable-task-step`. JenkinsRule only auto-activates plugins directly on the test
-  classpath — transitive plugin deps must be declared.
+  `workflow-durable-task-step`; Declarative needs `org.jenkinsci.plugins:pipeline-model-definition`
+  (test scope), the permission matrix `org.jenkins-ci.plugins:matrix-auth` (core no longer ships
+  `hudson.security.ProjectMatrixAuthorizationStrategy`). Declare the top-level plugin artifacts
+  only: the maven-hpi-plugin resolves their transitive *plugin* dependencies into
+  `target/test-classes/test-dependencies/*.hpi`, which JenkinsRule installs (plain Maven
+  transitives come with the artifact as usual).
+- i18n: `${%Key}` in a `config.jelly` resolves from `config.properties` / `config_zh_CN.properties`
+  beside the view (without them the raw key is shown). Keys must not contain `(` — Jelly parses
+  `%Key (args)` as a MessageFormat pattern (`%Cache TTL (seconds)` became key `Cache TTL` + arg
+  `seconds`), so use camelCase keys and keep punctuation in the properties value. Keys that do
+  contain a space must escape it in the properties files (`Default\ Value=默认值`) — unescaped,
+  Java ends the key at the first space and the title silently stays English. Inline help
+  localizes as `help-<field>_zh_CN.html` next to `help-<field>.html` / `help_zh_CN.html`. The
+  locale of Jelly `%keys` comes from the localizer `LocaleProvider`: in a running controller it
+  follows the request's `Accept-Language` (live check: `curl -H 'Accept-Language: zh-CN'
+  …/configure` shows the Chinese titles), under JenkinsRule it is the JVM default locale (pinned
+  to English by the harness — the header has no effect there), so `LocalizationTest` flips
+  `Locale.setDefault(...)` and restores it in a `finally`. Help fragments
+  (`/descriptor/<described class>/help/<field>`, what core puts into `helpURL=`) are negotiated
+  per request from `Accept-Language` even under JenkinsRule — set it on the `WebRequest`
+  (`setAdditionalHeader`), not client-wide.
+- In escape-by-default Jelly, `${h.escape(x)}` in body text escapes TWICE (the user sees
+  `&lt;`). Use `h.escape` only where the output is not escaped again: `f:entry title=` /
+  `description=` under `escapeEntryTitleAndDescription=false` (SECURITY-353 idiom). `f:checkbox
+  title=` and plain `${...}` body text escape themselves.
+- The build-page Retry button re-derives the job name from `location.pathname` in
+  `smart-select.js` (`jobFullName`): the regex must tolerate the leading `/`, or every retry
+  answers "Unknown job". `SecurityTest.retryRendersFetchedOptionsAsText` drives the real click →
+  `fetch` → DOM path in HtmlUnit (request counted through a `WebConnectionWrapper`); the
+  endpoint-only test cannot catch this class of bug.
+- `GET job/x/build` answers **405** on purpose while rendering the form (core: HTTP agents must
+  not mistake it for a successful trigger), and core shows that form to any reader — only the
+  trigger (`buildWithParameters`) is permission-checked. Assert 403 on triggers, not on the form;
+  a 403 comes back as `text/html`, so read it with `wc.getPage(url)`, not `goTo(url, "application/json")`.
+  Security realms: `JenkinsRule.DummySecurityRealm`'s constructor is not public here — use
+  `HudsonPrivateSecurityRealm(false, false, null)` + `createAccount(user, pass)`; `wc.login(user, pass)`
+  works with it.

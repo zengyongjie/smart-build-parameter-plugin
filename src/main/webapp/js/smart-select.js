@@ -43,7 +43,8 @@
         if (root && path.indexOf(root) === 0) {
             path = path.substring(root.length);
         }
-        var prefix = (path.match(/^(?:job\/[^/]+\/)+/) || [""])[0];
+        // location.pathname keeps its leading slash — tolerate it, or no job is ever found.
+        var prefix = (path.match(/^\/?(?:job\/[^\/]+\/)+/) || [""])[0];
         var names = [];
         var re = /job\/([^/]+)/g;
         var m;

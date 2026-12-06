@@ -28,6 +28,8 @@ public class ShellSelectSource extends SmartSelectSource {
 
     static final int DEFAULT_TIMEOUT_SECONDS = 5;
     static final int DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
+    /** Pipeline symbol of this source (unique across Jenkins; see {@link DescriptorImpl}). */
+    public static final String SYMBOL = "shellSource";
     /** How much of the command's stderr to keep for the inline error message. */
     private static final int STDERR_KEEP_BYTES = 2048;
 
@@ -185,8 +187,13 @@ public class ShellSelectSource extends SmartSelectSource {
         }
     }
 
+    /**
+     * Symbol {@value ShellSelectSource#SYMBOL}: the shorter {@code shell} is already taken by core's
+     * {@code hudson.tasks.Shell} builder, and in the Declarative {@code parameters {}} directive a
+     * nested {@code shell(…)} call resolves to that one ("Invalid parameter timeoutSeconds").
+     */
     @Extension
-    @Symbol("shell")
+    @Symbol(ShellSelectSource.SYMBOL)
     public static class DescriptorImpl extends hudson.model.Descriptor<SmartSelectSource> {
 
         @Override

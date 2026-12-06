@@ -324,7 +324,7 @@ class SmartSelectParameterDefinitionTest {
     void pipelineSymbolRegistersParameter(JenkinsRule r) throws Exception {
         WorkflowJob p = r.jenkins.createProject(WorkflowJob.class, "pipe-select");
         p.setDefinition(new CpsFlowDefinition(
-                "properties([parameters([smartSelect(name: 'BR', defaultValue: 'main', source: shell(command: 'printf \"main\\\\ndev\"'))])])\n"
+                "properties([parameters([smartSelect(name: 'BR', defaultValue: 'main', source: shellSource(command: 'printf \"main\\\\ndev\"'))])])\n"
                         + "node { echo \"branch=${params.BR}\" }", true));
         r.buildAndAssertSuccess(p);
 

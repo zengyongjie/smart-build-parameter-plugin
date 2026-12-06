@@ -1,1 +1,4 @@
 <p>URL to fetch (http/https). The response is parsed according to the response type.</p>
+<p><b>Security note:</b> the request is sent from the Jenkins controller, so it can reach hosts on
+your internal network as well as the public internet (an SSRF surface). Only grant Job/Configure
+to users you would trust to make such requests; no URL allow-list is enforced in this release.</p>
