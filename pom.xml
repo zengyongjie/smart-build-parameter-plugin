@@ -13,7 +13,7 @@
 
   <groupId>io.github.xvvx</groupId>
   <artifactId>smart-build-parameter-plugin</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <packaging>hpi</packaging>
 
   <name>Smart Build Parameter Plugin</name>
