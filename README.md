@@ -157,6 +157,13 @@ properties([
   payload) renders an inline error with a **Retry** button instead of breaking the page;
   the parameter renders no value control in that state, so it cannot be submitted, while
   the other parameters keep working.
+* Nothing a source starts outlives it. A shell command is killed together with every process
+  it started when it hits `timeoutSeconds` or exceeds `maxOutputBytes`, and whatever it left
+  running in the background is killed as soon as it returns — keep the command self-contained.
+  That cleanup is itself bounded: it never holds up a build page.
+  An HTTP request is bounded by one deadline that covers the connection, the headers and the
+  body, and its clients are shared. Page loads that overlap an uncached source share that one
+  execution instead of queuing up behind it.
 
 ### Modern pages
 
@@ -202,10 +209,13 @@ mvn test -Dtest=SmartBooleanParameterDefinitionTest#configRoundtrip  # single me
 
 The design document ([`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md), 中文) and the test
 plan with execution records ([`docs/TEST_PLAN.md`](docs/TEST_PLAN.md), 中文) document the
-behavioral contract and the verification: 60 hand-written JUnit 5 cases (JenkinsRule +
+behavioral contract and the verification: 72 hand-written JUnit 5 cases (JenkinsRule +
 HtmlUnit — unit, build-page and history-page DOM, security, performance, Declarative
-Pipeline, localization) plus the sanity checks the Jenkins parent POM injects into every
-build, and scripted end-to-end runs on a real Jenkins 2.580.2 LTS.
+Pipeline, localization, resource safety) plus the sanity checks the Jenkins parent POM
+injects into every build; scripted end-to-end runs on a real Jenkins 2.580.2 LTS (plugin
+lifecycle, full parameter matrix, resource probes inside the controller JVM); and
+real-browser scenarios driven over the DevTools protocol (headless Chrome, real clicks,
+alerts and key input).
 
 ## Changelog
 

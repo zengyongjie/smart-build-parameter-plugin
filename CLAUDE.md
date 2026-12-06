@@ -201,9 +201,9 @@ Extension point: parameter definitions extending `SimpleParameterDefinition` (je
 - Baseline API note: `EnvVars` is `hudson.EnvVars` on the 2.528 baseline (moved from `hudson.util.EnvVars`).
   JSON responses: `HttpResponses.okJSON(...)` does not exist on the bundled Stapler — return
   `new org.kohsuke.stapler.json.JsonHttpResponse(jsonObject)` instead (writes the object bare;
-  HtmlUnit receives it as `UnexpectedPage`, read via `getInputStream()`). Shell sources:
-  drain stdout/stderr on daemon threads (a full pipe deadlocks `waitFor`), bound the kept bytes,
-  and `destroyForcibly()` on timeout/over-limit.
+  HtmlUnit receives it as `UnexpectedPage`, read via `getInputStream()`). Shell sources: the
+  process contract is NFR-6 — see the resource-safety bullet below; in short, never rely on
+  `Process.destroyForcibly()` (kills the shell only) or on EOF to tell whether children are left.
 - Credentials plugin API (BOM-resolved `org.jenkins-ci.plugins:credentials`, NOT the old
   `com.cloudbees.plugins` groupId in dependency declarations): with Spring Security, use
   `CredentialsProvider.lookupCredentialsInItemGroup(...)` / `lookupCredentialsInItem(...` —
@@ -259,7 +259,89 @@ Extension point: parameter definitions extending `SimpleParameterDefinition` (je
 - `GET job/x/build` answers **405** on purpose while rendering the form (core: HTTP agents must
   not mistake it for a successful trigger), and core shows that form to any reader — only the
   trigger (`buildWithParameters`) is permission-checked. Assert 403 on triggers, not on the form;
-  a 403 comes back as `text/html`, so read it with `wc.getPage(url)`, not `goTo(url, "application/json")`.
+  a 403 comes back as `text/html`, so read it with `wc.goTo(url)` (no content type), and the 200
+  JSON with the `goTo(url, "application/json")` overload.
   Security realms: `JenkinsRule.DummySecurityRealm`'s constructor is not public here — use
   `HudsonPrivateSecurityRealm(false, false, null)` + `createAccount(user, pass)`; `wc.login(user, pass)`
   works with it.
+- **Resource safety (NFR-6, `ResourceLeakTest`, TC-RES-001…012)** — facts that were measured, not assumed:
+  - What the JDK does with a child's pipes at exit (Temurin 21.0.12 / 21.0.13, measured, and read in
+    `ProcessImpl.java`): the JVM's `process reaper` thread runs `ProcessPipeInputStream.processExited()`
+    to close the JVM's end and swap in an empty stream — but that method is `synchronized` on the stream,
+    and `BufferedInputStream.read()` holds the SAME monitor while it blocks in the pipe read. So a reader
+    that is inside `read()` when the process exits stays blocked until the last writer closes the pipe
+    (and pins the JDK's reaper thread, seen as `waiting for monitor entry` in a live thread dump); a
+    reader that is NOT inside `read()` at that moment gets EOF on its next read. A probe whose reader
+    happens to start after the exit shows "EOF at exit" — one such probe made it into this file once
+    and was wrong; make the reader block BEFORE the exit (`printf ok; sleep 0.3`) to see the real
+    behaviour. Either way EOF / a join timeout says NOTHING about processes the command left behind,
+    and `Process.destroyForcibly()` kills only the shell. The shell source tags every execution with an
+    env var (`MarkedProcessReaper.MARKER_ENV`, inherited by all descendants) and reaps by marker after
+    EVERY exit, not only on timeout.
+  - A process publishes its environment at the very END of `execve`; until then
+    `/proc/<pid>/environ` is empty (or cut short — 1 byte was seen twice). The lookup starts within a
+    millisecond of the command's return (`waitFor(50 ms)` returns AT the exit, it does not poll late),
+    so for `cmd &` as the last step it reads that empty environment in about 1 of 400 executions
+    (12/5000 in a faithful experiment, 1/306 live) and does not recognise the child → wait for it
+    (`MarkedProcessReaper.readEnviron`: a complete block ends with NUL; bound 200 ms). Kernel threads
+    have no environment at all — skip them by `PF_KTHREAD` (field 9 of the stat line), or the thorough
+    lookup waits 200 ms per kthread on a host without a PID namespace. This race was the root cause of a
+    603 s build page on the release candidate (TC-RES-011 / 012).
+  - Do not use core's `ProcessTree.killAll(Map)` for that: `killRecursively()` waits up to
+    `SoftKillWaitSeconds` (5 s) after SIGTERM for `/proc/<pid>/status` to vanish, and in a PID
+    namespace whose pid 1 does not reap (the Maven test container, a Pod whose pid 1 is Jenkins) an
+    orphan's zombie never does — a 1 s timeout took 6 s. Kill level by level (deepest first, TERM →
+    ≤ 500 ms → KILL) so that living parents reap their children, and treat state `Z`/`X` as gone.
+  - Reading every process's `environ` is expensive per fetch; `/proc/<pid>/stat` is cheap — filter
+    by start time and read only the environments of processes that started after the execution began.
+    Take the mark as `/proc/uptime` TICKS and compare it with field 22 of the stat line: the same
+    kernel clock on both sides, no wall clock anywhere (a wall-clock filter was suspected of the
+    603 s page and cleared by evidence — it is simply not needed).
+  - `Thread.join(long)` takes MILLISECONDS. The first fix handed it the remainder of a NANOSECOND
+    budget: `join(0)` (forever) when it was exhausted, ~1000 s otherwise — a leftover holding the
+    pipe plus blocked drain threads then held a build page for the lifetime of that leftover. The
+    wait for drain threads is now one shared bounded budget, converted, never allowed to become 0;
+    a drain thread still blocked afterwards means a writer escaped the lookup and triggers the
+    thorough one; what escapes both is logged (WARNING). TC-RES-009 checks BOTH drain positions —
+    the bug only showed with the stuck reader joined SECOND.
+  - When a test dies under `@Timeout`, surefire prints only `timed out after N seconds`: add a
+    temporary watchdog thread that prints `testThread.getStackTrace()` every few seconds — it pointed
+    at the exact `join` line in one run.
+  - `java.net.http.HttpClient`: `HttpRequest.timeout` ends with the HEADERS; with
+    `BodyHandlers.ofInputStream()` a body that stalls is read forever while the source monitor is
+    held (a 1 s timeout took 30 s). Use `sendAsync` + `get(timeout)` + a bounded `BodySubscriber`,
+    and `cancel(true)` on timeout — verified with a stub that sees the client hang up. Every
+    `HttpClient` owns a selector thread + a connection pool for as long as it is referenced: never
+    one per configured object (30 sources were 30 threads); share per connect-timeout value
+    (`HttpSelectSource.CLIENTS`). Tests count threads named `HttpClient-<n>-SelectorManager`.
+  - `fetch()` holds the source monitor while the source runs; without sharing, TTL 0 turns N
+    concurrent renders into N sequential executions. Callers that arrived while an execution was
+    running reuse its outcome (`Attempt.completedAtNanos >= arrivedNanos`).
+- Probing processes inside a container: the probing `sh -c '… grep jenkins.war …'` carries the
+  search word in its OWN command line (as do its `grep`/`tr` children) — match a prefix
+  (`java*jenkins.war*`), and write `tr "\0" " "` (double quotes inside the single-quoted `sh -c`
+  string; `"\\0"` translates backslash and `0`). `jcmd <pid> Thread.print|GC.heap_info` exists in
+  the `jenkins/jenkins` image.
+- Surefire selection: classes are comma-separated, methods of one class joined with `+`
+  (`-Dtest=A,B`, `-Dtest=A#m1+m2`) — `-Dtest=A+B` silently runs NOTHING and the build is green, so
+  always check that `Tests run:` appears. On the PowerShell → `wsl -- …` command line `-D…` goals
+  get split (`-Dsurefire.failIfNoSpecifiedTests=false` arrived as
+  `.failIfNoSpecifiedTests=false`): put Maven goals in a script file (`/tmp/sbp-build.sh`).
+- `value.jelly` of a `ParameterValue` is the READ-ONLY history page only
+  (`ParametersAction/index.jelly`, `readOnlyMode`); the build form is the definition's
+  `index.jelly`. Pipeline **Replay has no parameter form** (workflow-cps `ReplayAction`:
+  `form name="config"` with the script editor) — it resubmits the original `ParameterValue`s, so
+  the scenario to test is "rerun keeps the smart values", not "form prefilled".
+- `POST job/x/build` with the structured `json` answers **201 Created** unless the form's hidden
+  `statusCode`/`redirectTo` inputs are part of the JSON.
+- The usage-statistics footer is time-dependent: `UsageStatistics.footer.jelly` emits
+  `#usage-stats-div` + the `footer-resources.js` adjunct (single-quoted `st:adjunct` output) only
+  while a report is `due`, so two fetches of the same page seconds apart differ there. DOM
+  comparisons normalize it away whether present or not (`.local/e2e/normalize.py`).
+- Real-browser checks: `.local/e2e/browser.mjs` drives a private headless Chrome
+  (`--remote-debugging-port`, own `--user-data-dir`) over CDP from Windows Node — real mouse events
+  at element coordinates (click the `<label>`, not a possibly invisible input), `Input.insertText`
+  after `.focus()`, alerts observed via `Page.javascriptDialogOpening` and dismissed with
+  `Page.handleJavaScriptDialog`, `Memory.getDOMCounters` after `HeapProfiler.collectGarbage`. Stop
+  that Chrome by matching the private profile dir in the command line (`Get-CimInstance
+  Win32_Process`), never by image name.

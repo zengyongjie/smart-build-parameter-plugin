@@ -17,11 +17,15 @@ import hudson.security.ProjectMatrixAuthorizationStrategy;
 import jenkins.model.Jenkins;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.htmlunit.Page;
@@ -38,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -345,54 +350,71 @@ class SecurityTest {
 
     // ---------------------------------------------------------------- encoding (found by TC-FR4-003 review)
 
+    /** What {@link HttpSelectSource.BoundedBody} made of a body: the text, or the failure. */
+    private record Outcome(String text, Throwable failure, boolean cancelled) {
+    }
+
+    /** Drives a body collector exactly the way the HTTP client would (subscribe, chunks, complete). */
+    private static Outcome collect(byte[] bytes, int chunkSize, int limit) {
+        HttpSelectSource.BoundedBody body = new HttpSelectSource.BoundedBody(limit);
+        boolean[] cancelled = {false};
+        body.onSubscribe(new Flow.Subscription() {
+            @Override
+            public void request(long n) {
+                // the collector asks for everything up front; nothing to deliver here
+            }
+
+            @Override
+            public void cancel() {
+                cancelled[0] = true;
+            }
+        });
+        for (int pos = 0; pos < bytes.length; pos += chunkSize) {
+            body.onNext(List.of(ByteBuffer.wrap(bytes, pos, Math.min(chunkSize, bytes.length - pos))));
+        }
+        body.onComplete();
+        try {
+            return new Outcome(new String(body.getBody().toCompletableFuture().get(5, TimeUnit.SECONDS),
+                    StandardCharsets.UTF_8), null, cancelled[0]);
+        } catch (ExecutionException e) {
+            return new Outcome(null, e.getCause(), cancelled[0]);
+        } catch (InterruptedException | TimeoutException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /**
-     * Multi-byte UTF-8 sequences that straddle a read-chunk boundary must survive: the body is
+     * Multi-byte UTF-8 sequences that straddle a chunk boundary must survive: the body is
      * decoded once after it is complete. (Decoding per chunk used to corrupt CJK option values.)
      */
     @Test
-    void multiByteSequencesSurviveChunkBoundaries() throws Exception {
+    void multiByteSequencesSurviveChunkBoundaries() {
         String body = "华东-上海-生产\n华南-广州-预发\n" + "汉".repeat(4000); // 12000+ bytes of 3-byte sequences
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        assertEquals(body, HttpSelectSource.readBounded(chunked(bytes, 8192), 64 * 1024));
-        assertEquals(body, HttpSelectSource.readBounded(chunked(bytes, 1), 64 * 1024), "byte-at-a-time reads");
-        assertNull(HttpSelectSource.readBounded(chunked(bytes, 8192), 4096), "over the limit ⇒ null (error state)");
+        assertEquals(body, collect(bytes, 8192, 64 * 1024).text());
+        assertEquals(body, collect(bytes, 1, 64 * 1024).text(), "byte-at-a-time chunks");
 
-        // IOException while reading the body is reported, not swallowed as an empty option list.
-        InputStream broken = new InputStream() {
+        // Over the limit: the download is cancelled at once and the buffered bytes are dropped.
+        Outcome over = collect(bytes, 8192, 4096);
+        assertTrue(over.failure() instanceof HttpSelectSource.BodyTooLargeException, "over-limit ⇒ failure: " + over.failure());
+        assertTrue(over.cancelled(), "the subscription is cancelled, so the connection is released");
+        assertTrue(HttpSelectSource.translate(over.failure(), 10, 4096).getMessage().contains("exceeds"));
+
+        // A failure while reading the body is reported, not swallowed as an empty option list.
+        HttpSelectSource.BoundedBody broken = new HttpSelectSource.BoundedBody(64 * 1024);
+        broken.onSubscribe(new Flow.Subscription() {
             @Override
-            public int read() throws IOException {
-                throw new IOException("connection reset");
+            public void request(long n) {
             }
 
             @Override
-            public int read(byte[] b, int off, int len) throws IOException {
-                throw new IOException("connection reset");
+            public void cancel() {
             }
-        };
-        SmartSelectSource.SmartSourceException e = org.junit.jupiter.api.Assertions.assertThrows(
-                SmartSelectSource.SmartSourceException.class, () -> HttpSelectSource.readBounded(broken, 64 * 1024));
-        assertTrue(e.getMessage().contains("IOException"), "names the failure: " + e.getMessage());
-    }
-
-    private static InputStream chunked(byte[] bytes, int chunkSize) {
-        return new InputStream() {
-            private int pos;
-
-            @Override
-            public int read() {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public int read(byte[] b, int off, int len) {
-                if (pos >= bytes.length) {
-                    return -1;
-                }
-                int n = Math.min(Math.min(len, chunkSize), bytes.length - pos);
-                System.arraycopy(bytes, pos, b, off, n);
-                pos += n;
-                return n;
-            }
-        };
+        });
+        broken.onError(new IOException("connection reset"));
+        Throwable failure = assertThrows(ExecutionException.class,
+                () -> broken.getBody().toCompletableFuture().get(5, TimeUnit.SECONDS)).getCause();
+        assertTrue(HttpSelectSource.translate(failure, 10, 64 * 1024).getMessage().contains("IOException"),
+                "names the failure: " + failure);
     }
 }

@@ -13,17 +13,25 @@ import hudson.security.ACL;
 import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jenkins.model.Jenkins;
@@ -48,6 +56,12 @@ import org.kohsuke.stapler.QueryParameter;
  * follows the Jenkins JVM defaults; timeouts, non-2xx statuses, over-limit bodies and parse
  * failures surface as inline errors exactly like FR-3. The credential secret never appears in
  * any message or log.</p>
+ *
+ * <p>Resource contract (TC-RES-004/005 in docs/TEST_PLAN.md): one deadline bounds the whole
+ * exchange — connect, headers <em>and body</em> — so a stalling endpoint can never pin a render
+ * thread on the source monitor, and a stalled exchange is cancelled, which closes its connection.
+ * HTTP clients are shared, because every {@link HttpClient} owns a selector thread and a
+ * connection pool for as long as it is referenced.</p>
  */
 public class HttpSelectSource extends SmartSelectSource {
 
@@ -67,6 +81,14 @@ public class HttpSelectSource extends SmartSelectSource {
     static final String PARSE_JSON_PATH = "jsonPath";
     static final String PARSE_TEXT_LINES = "textLines";
 
+    /**
+     * One client per connect-timeout value, shared by every configured source (the connect
+     * timeout is the only setting a client would hold for a single source). Safe to share: no
+     * cookie handler is installed and all per-request state (authorization, timeouts, body cap)
+     * travels with the request or the body subscriber.
+     */
+    private static final ConcurrentMap<Integer, HttpClient> CLIENTS = new ConcurrentHashMap<>();
+
     private final String url;
     private final int timeoutSeconds;
     private final int cacheTtlSeconds;
@@ -75,9 +97,6 @@ public class HttpSelectSource extends SmartSelectSource {
     private final String responseType;
     private final String jsonPath;
     private final int maxOutputBytes;
-
-    /** One client per fetch: cheap enough, immune to config changes and serialization concerns. */
-    private transient HttpClient client;
 
     @DataBoundConstructor
     public HttpSelectSource(String url, Integer timeoutSeconds, Integer cacheTtlSeconds, String authType,
@@ -168,44 +187,70 @@ public class HttpSelectSource extends SmartSelectSource {
         }
 
         HttpRequest.Builder request = HttpRequest.newBuilder(target)
-                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .timeout(Duration.ofSeconds(timeoutSeconds)) // covers connect + headers
                 .GET();
         applyAuthorization(request);
 
-        HttpResponse<InputStream> response;
+        // The JDK's request timer ends once the headers are in. The body of a response that
+        // stalls mid-stream would otherwise be read without any bound, while this source's
+        // monitor is held — every other render of the parameter would queue up behind it. So one
+        // deadline covers the whole exchange, and a missed one cancels the exchange (which closes
+        // its connection) instead of leaving it behind (TC-RES-004).
+        CompletableFuture<HttpResponse<byte[]>> pending = clientFor(timeoutSeconds)
+                .sendAsync(request.build(), info -> new BoundedBody(maxOutputBytes));
+        HttpResponse<byte[]> response;
         try {
-            if (client == null) {
-                client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(timeoutSeconds)).build();
-            }
-            response = client.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
-        } catch (java.net.http.HttpTimeoutException e) {
+            response = pending.get(timeoutSeconds, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            pending.cancel(true);
             throw new SmartSourceException(Messages.HttpSelectSource_Timeout(timeoutSeconds));
-        } catch (IOException e) {
-            // Connect/IO problems: message names the cause, never carries credentials.
-            throw new SmartSourceException(Messages.HttpSelectSource_Connection_failed(e.getClass().getSimpleName()));
         } catch (InterruptedException e) {
+            pending.cancel(true);
             Thread.currentThread().interrupt();
             throw new SmartSourceException(Messages.HttpSelectSource_Interrupted());
+        } catch (ExecutionException e) {
+            throw translate(e.getCause(), timeoutSeconds, maxOutputBytes);
         }
 
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
-            drainQuietly(response.body());
             throw new SmartSourceException(Messages.HttpSelectSource_Http_status(status));
         }
 
-        String body = readBounded(response.body(), maxOutputBytes);
-        if (body == null) { // over the limit
-            throw new SmartSourceException(Messages.HttpSelectSource_Output_too_large(maxOutputBytes));
-        }
         try {
-            return cleanOptions(parse(body));
+            // Decode ONCE, after the whole body is in: decoding each chunk on its own corrupts
+            // multi-byte UTF-8 sequences (e.g. CJK option values) that straddle a chunk boundary.
+            return cleanOptions(parse(new String(response.body(), StandardCharsets.UTF_8)));
         } catch (SmartSourceException e) {
             throw e;
         } catch (RuntimeException e) {
             LOGGER.log(Level.FINE, () -> "smartSelect http parse failed for " + url + ": " + e);
             throw new SmartSourceException(Messages.HttpSelectSource_Parse_failed());
         }
+    }
+
+    /** The shared client for this source's connect timeout (one selector thread per distinct value). */
+    private static HttpClient clientFor(int timeoutSeconds) {
+        return CLIENTS.computeIfAbsent(timeoutSeconds,
+                seconds -> HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(seconds)).build());
+    }
+
+    /**
+     * Maps an exchange failure to the structured inline error: over-limit body, timeout, and
+     * everything else by its exception class (never a message text — it could echo a URL).
+     * Package-private for the unit tests of the body collector.
+     */
+    static SmartSourceException translate(Throwable failure, int timeoutSeconds, int limit) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t instanceof BodyTooLargeException) {
+                return new SmartSourceException(Messages.HttpSelectSource_Output_too_large(limit));
+            }
+            if (t instanceof HttpTimeoutException) { // includes HttpConnectTimeoutException
+                return new SmartSourceException(Messages.HttpSelectSource_Timeout(timeoutSeconds));
+            }
+        }
+        return new SmartSourceException(Messages.HttpSelectSource_Connection_failed(
+                failure == null ? "unknown" : failure.getClass().getSimpleName()));
     }
 
     /** Adds the credential-store Authorization header (D3); never logs or exposes the secret. */
@@ -233,37 +278,90 @@ public class HttpSelectSource extends SmartSelectSource {
         }
     }
 
-    /**
-     * Reads up to {@code limit} bytes; returns null when the body exceeds it (over-limit error).
-     * Package-private so the chunk-boundary behaviour can be unit-tested with a synthetic stream.
-     */
-    static String readBounded(InputStream in, int limit) throws SmartSourceException {
-        try (InputStream body = in) {
-            ByteArrayOutputStream buf = new ByteArrayOutputStream();
-            byte[] chunk = new byte[8192];
-            int total = 0;
-            int n;
-            while ((n = body.read(chunk)) != -1) {
-                total += n;
-                if (total > limit) {
-                    return null;
-                }
-                buf.write(chunk, 0, n);
-            }
-            // Decode ONCE, after the whole body is in: decoding each chunk on its own corrupts
-            // multi-byte UTF-8 sequences (e.g. CJK option values) that straddle a chunk boundary.
-            return buf.toString(StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            // Mid-body I/O failure: report it instead of silently returning an empty option list.
-            throw new SmartSourceException(Messages.HttpSelectSource_Connection_failed(e.getClass().getSimpleName()));
+    /** Signals that the response body crossed {@code maxOutputBytes} (the over-limit error state). */
+    static final class BodyTooLargeException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        BodyTooLargeException(int limit) {
+            super("response body exceeds " + limit + " bytes");
         }
     }
 
-    private static void drainQuietly(InputStream in) {
-        try (InputStream ignored = in) {
-            // body fully consumed/closed by try-with-resources
-        } catch (IOException ignored) {
-            // best effort
+    /**
+     * Collects the body into a byte array under a hard cap. The moment more than {@code limit}
+     * bytes have arrived the subscription is cancelled — the download stops and the connection
+     * is released — and the buffered bytes are dropped. Package-private so the chunk-boundary
+     * behaviour can be unit-tested with synthetic buffers.
+     */
+    static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
+
+        private final int limit;
+        private final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        private final CompletableFuture<byte[]> body = new CompletableFuture<>();
+        private Flow.Subscription subscription;
+
+        BoundedBody(int limit) {
+            this.limit = limit;
+        }
+
+        @Override
+        public synchronized void onSubscribe(Flow.Subscription s) {
+            if (subscription != null) { // Reactive Streams: at most one subscription
+                s.cancel();
+                return;
+            }
+            subscription = s;
+            s.request(Long.MAX_VALUE);
+        }
+
+        @Override
+        public synchronized void onNext(List<ByteBuffer> chunks) {
+            if (subscription == null) { // already completed, failed or cancelled
+                return;
+            }
+            try {
+                for (ByteBuffer chunk : chunks) {
+                    int n = chunk.remaining();
+                    if (n > limit - buf.size()) {
+                        fail(new BodyTooLargeException(limit));
+                        return;
+                    }
+                    byte[] copy = new byte[n];
+                    chunk.get(copy);
+                    buf.write(copy, 0, n);
+                }
+            } catch (RuntimeException e) { // never leave the exchange hanging on our account
+                fail(e);
+            }
+        }
+
+        @Override
+        public synchronized void onError(Throwable t) {
+            fail(t);
+        }
+
+        @Override
+        public synchronized void onComplete() {
+            if (subscription == null) {
+                return;
+            }
+            subscription = null;
+            body.complete(buf.toByteArray());
+        }
+
+        @Override
+        public CompletionStage<byte[]> getBody() {
+            return body;
+        }
+
+        private void fail(Throwable t) {
+            if (subscription != null) {
+                subscription.cancel(); // stops the download and releases the connection
+                subscription = null;
+            }
+            buf.reset();
+            body.completeExceptionally(t);
         }
     }
 

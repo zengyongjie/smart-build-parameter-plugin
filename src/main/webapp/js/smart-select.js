@@ -245,8 +245,8 @@
     /** FR-3 行为规范 4 "retry": re-run the source server-side, swap in fresh options. */
     function reloadOptions(root) {
         var url = root.getAttribute("data-retry-url");
-        if (!url) {
-            return;
+        if (!url || root.getAttribute("data-smart-retrying") === "true") {
+            return; // no entry, or a retry is still in flight — a second click must not start a second run
         }
         var query = "?job=" + encodeURIComponent(jobFullName())
                 + "&name=" + encodeURIComponent(parameterName(root));

@@ -2,4 +2,6 @@
   The shell command, executed with <code>/bin/sh -c</code> <b>on the controller</b>. Runs as the
   Jenkins controller user — whoever can edit this job can run this command, so treat the
   permission accordingly. Output: one option per line.
+  The command must finish by itself: when it exits (or hits the timeout), every process it
+  started is killed — including one it left running in the background.
 </div>

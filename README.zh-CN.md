@@ -140,6 +140,11 @@ properties([
 * 源失败（非零退出码、HTTP 错误、超时、输出超限、载荷非法）时渲染内联错误与
   **Retry** 按钮，不会破坏整个页面；该参数此时不渲染取值控件（不会被提交），其余参数
   照常工作。
+* **来源启动的东西不会比这次执行活得更久。** Shell 命令到达 `timeoutSeconds` 或输出超过
+  `maxOutputBytes` 时，会连同它启动的所有进程一起被终止；命令返回时留在后台的进程也会
+  随即被清理——请让命令自包含。清理本身也是有界的，不会拖住构建页。
+  HTTP 请求由一个覆盖建连、响应头、响应体的 deadline 约束，
+  客户端是共享的。多个页面加载同时撞上未缓存的来源时，共享同一次执行，而不是排队重跑。
 
 ### 现代化页面
 
@@ -176,9 +181,11 @@ mvn test -Dtest=SmartBooleanParameterDefinitionTest#configRoundtrip  # 单个方
 ```
 
 设计文档（[`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md)）与含执行记录的测试计划
-（[`docs/TEST_PLAN.md`](docs/TEST_PLAN.md)）记录了行为契约与验证情况：60 个手写 JUnit 5 用例
-（JenkinsRule + HtmlUnit——单元、构建页与历史页 DOM、安全、性能、声明式 Pipeline、国际化），
-外加 Jenkins 父 POM 注入到每次构建中的健全性检查，以及在真实 Jenkins 2.580.2 LTS 上的脚本化端到端验证。
+（[`docs/TEST_PLAN.md`](docs/TEST_PLAN.md)）记录了行为契约与验证情况：72 个手写 JUnit 5 用例
+（JenkinsRule + HtmlUnit——单元、构建页与历史页 DOM、安全、性能、声明式 Pipeline、国际化、
+资源安全），外加 Jenkins 父 POM 注入到每次构建中的健全性检查；在真实 Jenkins 2.580.2 LTS 上
+的脚本化端到端验证（插件生命周期、全场景参数矩阵、控制器 JVM 内的资源探针）；以及经
+DevTools 协议驱动的真实浏览器场景（无头 Chrome，真实点击、告警框与按键）。
 
 ## 更新日志
 
